@@ -1,0 +1,13 @@
+{
+  "name": "local-mods",
+  "owner": {
+    "name": "samestump"
+  },
+  "plugins": [
+    {
+      "name": "clawd-band",
+      "source": "./",
+      "description": "Clawd walks above the prompt and teases you for vibecoding"
+    }
+  ]
+}

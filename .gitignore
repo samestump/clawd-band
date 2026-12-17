@@ -1,0 +1,6 @@
+# типы, которые Claude Code генерирует для редактора
+.claude-plugin/types/
+node_modules/
+*.log
+.DS_Store
+*~

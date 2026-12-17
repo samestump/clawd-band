@@ -1,0 +1,1 @@
+{ "name": "clawd-band", "version": "0.1.0", "description": "Clawd walks above the prompt and teases you for vibecoding", "types": "./types/index.d.ts" }

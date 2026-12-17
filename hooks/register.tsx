@@ -1,0 +1,574 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+import type { Act, Clawd, Memory, Mood, TurnStats } from '../types'
+import { FACTS, Q } from './quips'
+import type { QuipKey } from './quips'
+
+
+const TPS = 10 // тиков в секунду
+const WALK = 16 // ширина дорожки
+const SLEEP_T = 180 * TPS // 3 минуты без дела — засыпает
+const LONG_T = 90 * TPS // ход дольше 90с — жалуется
+const SAY_HOLD = 6 * TPS // реплика висит 6с после того, как допечатана
+const AI_EVERY = 3 * 60_000 // не чаще раза в 3 минуты
+const AI_CHANCE = 0.35 // и не после каждого ответа
+const AI_SYSTEM = [
+  'Ты Clawd — маленький оранжевый пиксельный персонаж, живёшь над строкой ввода в терминале Claude Code.',
+  'Напиши ОДНУ короткую дружескую подколку пользователю по-русски: про то, что он попросил, и как прошёл ход.',
+  'Юмор добрый и ироничный, как у приятеля-программиста. Без мата, без оскорблений, без кавычек и эмодзи.',
+  'Не длиннее 45 символов. Ответь только самой фразой.',
+].join(' ')
+
+// ответ модели → одна строка для реплики, или null, если вышло не то
+export function cleanLine(text: string): string | null {
+  const line = (text.trim().split('\n')[0] ?? '').replace(/^[«"'„“\s-]+|[»"'“”\s]+$/g, '').trim()
+  return line && line.length <= 60 ? line : null
+}
+
+export function aiAsk(prompt: string, t: TurnStats, secs: number): string {
+  const facts = [
+    `длился ${Math.round(secs)} с`, `правок ${t.edits}`, `файлов ${t.files}`, `команд ${t.bash}`,
+    `прочитано ${t.reads}`, `ошибок ${t.fails}`, `красных тестов ${t.red}`, `помощников ${t.agents}`,
+  ].join(', ')
+  return `Пользователь попросил: ${prompt.slice(0, 300) || '(неизвестно)'}\nХод Claude: ${facts}.`
+}
+
+const MILESTONES = [10, 25, 50, 100, 150, 200]
+const HOUR = 3600_000
+
+export const INITIAL: Clawd = {
+  t: 0, x: 0, target: 10, mood: 'idle', moodUntil: 0, busy: false, busySince: 0, sweated: false,
+  lastSeen: 0, restUntil: 20, watchUntil: 0, say: '', sayAt: 0, recent: [], blinkAt: 30,
+  quiet: false, ai: true, night: false, act: '', actUntil: 0, pokes: 0, pokeAt: -1e9,
+  turn: { edits: 0, files: 0, paths: [], bash: 0, reads: 0, fails: 0, red: 0, agents: 0 },
+  crew: [], festive: false,
+}
+
+export const isFestive = (d: Date) => (d.getMonth() === 11 && d.getDate() >= 20) || (d.getMonth() === 0 && d.getDate() <= 10)
+const isNyEve = (d: Date) => (d.getMonth() === 11 && d.getDate() === 31) || (d.getMonth() === 0 && d.getDate() <= 2)
+
+// самый интересный факт хода (в конце списка FACTS — важнее)
+export function turnFact(t: TurnStats, secs: number, rnd: Rnd): string | null {
+  for (let i = FACTS.length - 1; i >= 0; i--) {
+    const f = FACTS[i]
+    if (!f || !f[0](t, secs)) continue
+    const lines = f[1](t, secs)
+    return lines[Math.floor(rnd() * lines.length)] ?? null
+  }
+  return null
+}
+
+type Rnd = () => number
+
+const clawd = atom({ plugin: 'clawd-band', key: 'clawd' } as const, INITIAL)
+
+const between = (rnd: Rnd, a: number, b: number) => a + Math.floor(rnd() * (b - a + 1))
+
+function say(s: Clawd, text: string): Clawd {
+  if (s.quiet) return s
+  return { ...s, say: text, sayAt: s.t, recent: [text, ...s.recent].slice(0, 4) }
+}
+
+// реплика по ключу, кроме четырёх последних сказанных
+function speak(s: Clawd, key: QuipKey, rnd: Rnd): Clawd {
+  const all: string[] = Q[key]
+  const fresh = all.filter(q => !s.recent.includes(q))
+  const q = (fresh.length ? fresh : all)[Math.floor(rnd() * (fresh.length || all.length))]
+  return q === undefined ? s : say(s, q)
+}
+
+const feel = (s: Clawd, mood: Mood, secs: number): Clawd => ({ ...s, mood, moodUntil: s.t + secs * TPS, act: '' })
+const TEMP: Mood[] = ['happy', 'sad', 'error', 'scared', 'love', 'grumpy']
+const ACTS: Exclude<Act, ''>[] = ['sit', 'squat', 'wave', 'dance', 'stretch', 'look', 'cool', 'coffee']
+
+// следующая точка: в сторону, где больше места, минимум на 4 клетки
+// шаг 4 клетки, а в широком терминале — подальше; cols — ширина дорожки
+const wander = (s: Clawd, rnd: Rnd, cols: number) => {
+  if (cols < 8) return between(rnd, 0, cols)
+  const min = Math.min(4 + Math.floor(cols / 6), Math.floor(cols / 2))
+  return s.x < cols / 2 ? between(rnd, Math.min(s.x + min, cols), cols) : between(rnd, 0, Math.max(s.x - min, 0))
+}
+
+const roams = (m: Mood) => m === 'idle' || m === 'work'
+const isWalking = (s: Clawd) =>
+  roams(s.mood) && s.x !== s.target && s.t >= s.restUntil && s.t >= s.watchUntil
+
+export function step(prev: Clawd, rnd: Rnd, cols = WALK): Clawd {
+  // старое состояние после перезагрузки мода могло быть без новых полей
+  let s: Clawd = { ...INITIAL, ...prev, t: prev.t + 1 }
+  const t = s.t
+  // терминал сузился — не стоять за краем
+  if (s.x > cols || s.target > cols) s = { ...s, x: Math.min(s.x, cols), target: Math.min(s.target, cols) }
+  if (s.act && t >= s.actUntil) s = { ...s, act: '' }
+
+  if (TEMP.includes(s.mood) && t >= s.moodUntil)
+    s = { ...s, mood: s.busy ? 'work' : 'idle', restUntil: t + between(rnd, 10, 30) }
+  if (s.mood === 'idle' && t - s.lastSeen > SLEEP_T) s = { ...s, mood: 'sleep', say: '', act: '' }
+  if (s.say && t > s.sayAt + s.say.length + SAY_HOLD) s = { ...s, say: '' }
+  if (t >= s.blinkAt + 2) s = { ...s, blinkAt: t + between(rnd, 20, 70) }
+  if (s.busy && !s.sweated && t - s.busySince > LONG_T) s = speak({ ...s, sweated: true }, 'long', rnd)
+
+  if (roams(s.mood) && t >= s.restUntil && t >= s.watchUntil) {
+    const work = s.mood === 'work'
+    if (s.x !== s.target) {
+      if (t % (work ? 1 : 3) === 0) s = { ...s, x: s.x + Math.sign(s.target - s.x) }
+    } else {
+      s = { ...s, target: wander(s, rnd, cols), restUntil: t + (work ? between(rnd, 5, 20) : between(rnd, 40, 120)) }
+      if (!work && rnd() < 0.4) {
+        // остановился и занялся чем-нибудь
+        const act = ACTS[Math.floor(rnd() * ACTS.length)] ?? 'sit'
+        const until = t + between(rnd, 40, 90)
+        s = { ...s, act, actUntil: until, restUntil: until }
+        if (!s.say && rnd() < 0.5) s = speak(s, act, rnd)
+      } else if (!s.say && rnd() < (work ? 0.3 : 0.6))
+        s = speak(s, work ? 'work' : s.festive && rnd() < 0.4 ? 'newyear' : s.night && rnd() < 0.5 ? 'night' : 'idle', rnd)
+    }
+  }
+  return s
+}
+
+export type Signal = 'start' | 'answer' | 'aborted' | 'error' | 'typing' | 'pet'
+
+export function react(prev: Clawd, sig: Signal, rnd: Rnd, cols = WALK): Clawd {
+  const t = prev.t
+  const s: Clawd = { ...INITIAL, ...prev, lastSeen: t, act: '' }
+  const asleep = prev.mood === 'sleep'
+  switch (sig) {
+    case 'start': {
+      const w: Clawd = {
+        ...s, busy: true, busySince: t, sweated: false, restUntil: t, watchUntil: 0, target: wander(s, rnd, cols),
+        turn: INITIAL.turn,
+        mood: TEMP.includes(s.mood) ? s.mood : 'work',
+      }
+      if (asleep) return speak(w, 'wake', rnd)
+      return w.say && t - w.sayAt < 30 ? w : speak(w, 'work', rnd) // свежую реплику на промпт не перебиваем
+    }
+    case 'answer': {
+      // по итогам хода подкалывает фактами, если было что считать
+      const h = feel({ ...s, busy: false }, 'happy', 5)
+      const fact = turnFact(s.turn, (t - s.busySince) / TPS, rnd)
+      return fact && rnd() < 0.8 ? say(h, fact) : speak(h, 'happy', rnd)
+    }
+    case 'aborted':
+      return speak(feel({ ...s, busy: false }, 'sad', 7), 'sad', rnd)
+    case 'error':
+      return speak(feel({ ...s, busy: false }, 'error', 7), 'error', rnd)
+    case 'typing': {
+      const w: Clawd = { ...s, watchUntil: t + 20 }
+      return asleep ? speak({ ...w, mood: 'idle' }, 'wake', rnd) : w
+    }
+    case 'pet':
+      return speak(feel(s, 'love', 4), 'love', rnd)
+  }
+}
+
+// тычок мышкой (или Enter по Clawd): вздрагивает, потом злится, потом уходит
+export function poke(prev: Clawd, rnd: Rnd, cols = WALK): Clawd {
+  const t = prev.t
+  const s: Clawd = { ...INITIAL, ...prev, lastSeen: t, act: '' }
+  const pokes = t - s.pokeAt < 3 * TPS ? s.pokes + 1 : 1
+  const p: Clawd = { ...s, pokes, pokeAt: t }
+  if (prev.mood === 'sleep') return speak(feel(p, 'scared', 2), 'wake', rnd)
+  if (pokes >= 6) {
+    const far = p.x < cols / 2 ? cols : 0
+    return speak({ ...feel(p, 'grumpy', 2), pokes: 0, target: far, restUntil: t }, 'flee', rnd)
+  }
+  if (pokes >= 3) return speak(feel(p, 'grumpy', 2), 'annoyed', rnd)
+  return speak(feel(p, 'scared', 1), 'poke', rnd)
+}
+
+export type ToolKind =
+  | 'read' | 'search' | 'edit' | 'bash' | 'web' | 'agent' | 'danger' | 'tests' | 'commit' | 'push'
+
+const TOOL_KIND: Record<string, ToolKind> = {
+  Read: 'read', Grep: 'search', Glob: 'search', Edit: 'edit', Write: 'edit', MultiEdit: 'edit',
+  NotebookEdit: 'edit', WebFetch: 'web', WebSearch: 'web', Agent: 'agent', Task: 'agent',
+}
+const DANGER = /\brm\s+-\w*(rf|fr)|--force\b|\bpush\s+-f\b|reset\s+--hard|\bmkfs|\bdd\s+if=|drop\s+(table|database)|chmod\s+-R\s+777/i
+const TESTS = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?test|\bpytest\b|cargo\s+test|go\s+test|\bvitest\b|\bjest\b|plugin\s+test/
+
+export function classify(tool: string, command = ''): ToolKind | null {
+  if (tool !== 'Bash') return TOOL_KIND[tool] ?? null
+  if (DANGER.test(command)) return 'danger'
+  if (TESTS.test(command)) return 'tests'
+  if (/\bgit\s+commit\b/.test(command)) return 'commit'
+  if (/\bgit\s+push\b/.test(command)) return 'push'
+  return 'bash'
+}
+
+const BASH_KINDS: ToolKind[] = ['bash', 'danger', 'tests', 'commit', 'push']
+
+function count(t: TurnStats, kind: ToolKind, path: string): TurnStats {
+  const paths = kind === 'edit' && path && !t.paths.includes(path) ? [...t.paths, path] : t.paths
+  return {
+    ...t, paths, files: paths.length,
+    edits: t.edits + (kind === 'edit' ? 1 : 0),
+    reads: t.reads + (kind === 'read' || kind === 'search' ? 1 : 0),
+    bash: t.bash + (BASH_KINDS.includes(kind) ? 1 : 0),
+    agents: t.agents + (kind === 'agent' ? 1 : 0),
+  }
+}
+
+export function toolStart(prev: Clawd, kind: ToolKind, rnd: Rnd, path = '', onMain = false): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev, lastSeen: prev.t, turn: count({ ...INITIAL.turn, ...prev.turn }, kind, path) }
+  if (kind === 'danger') return speak(feel(s, 'scared', 3), 'scared', rnd)
+  if (kind === 'commit' && onMain) return speak(feel(s, 'scared', 2), 'commitMain', rnd)
+  if (kind === 'tests' || kind === 'commit' || kind === 'push') return speak(s, kind, rnd)
+  return !s.say && rnd() < 0.25 ? speak(s, kind, rnd) : s
+}
+
+export function toolEnd(prev: Clawd, kind: ToolKind, failed: boolean, rnd: Rnd): Clawd {
+  const s0: Clawd = { ...INITIAL, ...prev }
+  const turn = { ...INITIAL.turn, ...s0.turn }
+  const s: Clawd = {
+    ...s0,
+    turn: { ...turn, fails: turn.fails + (failed ? 1 : 0), red: turn.red + (kind === 'tests' && failed ? 1 : 0) },
+  }
+  if (kind === 'tests')
+    return failed ? speak(feel(s, 'error', 3), 'testsRed', rnd) : speak(feel(s, 'happy', 3), 'testsGreen', rnd)
+  return failed && rnd() < 0.5 ? speak(feel(s, 'error', 2), 'oops', rnd) : s
+}
+
+// помощник живёт от начала до конца хода субагента, а не до возврата вызова Agent:
+// фоновый субагент возвращает вызов сразу, а работает ещё долго
+export function agentStart(prev: Clawd, id: string, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev }
+  if (s.crew.includes(id)) return s
+  const n: Clawd = { ...s, crew: [...s.crew, id], lastSeen: s.t }
+  return s.crew.length ? n : speak(n, 'buddyHi', rnd)
+}
+
+export function agentEnd(prev: Clawd, id: string, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev }
+  if (!s.crew.includes(id)) return s
+  const n: Clawd = { ...s, crew: s.crew.filter(c => c !== id) }
+  return n.crew.length === 0 && rnd() < 0.5 ? speak(n, 'buddyBye', rnd) : n
+}
+
+export function promptKey(text: string): QuipKey | null {
+  const t = text.trim().toLowerCase()
+  if (!t || t.startsWith('/')) return null
+  if (/спасибо|спс|благодарю|thank/.test(t)) return 'thanks'
+  if (/сделай красиво|make it (pretty|beautiful|nice)/.test(t)) return 'pretty'
+  if (/не работает|сломал|doesn'?t work|broken/.test(t)) return 'broken'
+  if (/ещё раз|еще раз|снова|again/.test(t)) return 'again'
+  if (/почини|исправь|\bfix\b/.test(t)) return 'fix'
+  if (t.length <= 5) return 'short'
+  return null
+}
+
+export function onPrompt(prev: Clawd, text: string, milestone: string | null, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev, lastSeen: prev.t, watchUntil: 0 }
+  if (milestone) return say(s, milestone)
+  const key = promptKey(text)
+  if (!key) return s
+  return key === 'thanks' ? speak(feel(s, 'love', 4), 'thanks', rnd) : speak(s, key, rnd)
+}
+
+export function greetKey(gapMs: number | null, hour: number): QuipKey | null {
+  if (gapMs === null) return 'hello'
+  if (gapMs > 72 * HOUR) return 'missed'
+  if (gapMs < 8 * HOUR) return null
+  return hour < 5 ? 'nightGreet' : hour < 12 ? 'morning' : hour < 18 ? 'day' : 'evening'
+}
+
+const dayKey = (ms: number) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
+}
+const freshMemory = (now: number): Memory =>
+  ({ firstSeenAt: now, lastSeenAt: now, day: dayKey(now), today: 0, total: 0, pets: 0, quiet: false, ai: true })
+
+// Позы собраны из тех же блоков, что и логотип Claude Code: ' ▐▛███▜▌ ' / '▝▜█████▛▘' / '  ▘▘ ▝▝  '
+const EYES = {
+  front: '▛███▜',
+  cool: '▛▀▀▀▜',
+  grumpy: '▄███▄',
+  left: '▜███▜',
+  right: '▛███▛',
+  shut: '█████',
+  joy: '▙███▟',
+  wide: '▀███▀',
+  dizzy: '▜███▛',
+}
+
+const SPRITE = 9
+const SIDE = 4
+const BLANK = ' '.repeat(SPRITE)
+const LEGS = '  ▘▘ ▝▝  '
+const STEP = '  ▝▘▝▘   '
+// руки: левая половина головы, правая, туловище
+const ARMS = {
+  down: [' ▐', '▌ ', '▝▜█████▛▘'],
+  up: ['▗▟', '▙▖', ' ▜█████▛ '],
+  left: ['▗▟', '▌ ', ' ▜█████▛▘'],
+  right: [' ▐', '▙▖', '▝▜█████▛ '],
+} as const
+const MARK: Partial<Record<Mood, string>> = { love: '<3', happy: '*', scared: '!!', error: '!', sad: '..', grumpy: '#' }
+
+// новогодняя шапка над головой: красная, с белым помпоном в последней клетке
+export const HAT = '  ▄███▀▀●'
+// помощник-субагент: маленький Clawd на две нижние строки
+const MINI = 5
+
+// кадр: строки спрайта (3, с шапкой 4), колонка справа и где голова/туловище
+export function pose(s: Clawd, walking: boolean, hat = false) {
+  const { t, mood, act } = s
+  const blink = t >= s.blinkAt && t < s.blinkAt + 2
+  let eyes =
+    mood === 'sleep' || blink ? EYES.shut
+    : mood === 'scared' ? EYES.wide
+    : mood === 'error' ? EYES.dizzy
+    : mood === 'grumpy' ? EYES.grumpy
+    : mood === 'happy' || mood === 'love' ? EYES.joy
+    : walking ? (s.target < s.x ? EYES.left : EYES.right)
+    : EYES.front
+  let arms: keyof typeof ARMS = mood === 'happy' || mood === 'love' ? 'up' : 'down'
+  let sitting = mood === 'sleep'
+  let legs = walking && Math.floor(t / (mood === 'work' ? 1 : 3)) % 2 ? STEP : LEGS
+  let mark = ''
+  let cup = ''
+  const beat = (n: number) => Math.floor(t / n) % 2 === 1
+  switch (act) {
+    case 'sit': sitting = true; break
+    case 'squat': sitting = beat(6); break
+    case 'wave': arms = beat(3) ? 'left' : 'down'; break
+    case 'dance': arms = beat(4) ? 'left' : 'right'; legs = beat(4) ? STEP : LEGS; mark = '~'; break
+    case 'stretch': arms = 'up'; eyes = EYES.shut; break
+    case 'look': if (!blink) eyes = beat(10) ? EYES.left : EYES.right; break
+    case 'cool': if (!blink) eyes = EYES.cool; break
+    case 'coffee': mark = beat(4) ? ' ~' : '~'; cup = 'c[_]'; break
+    case '': break
+  }
+  if (!mark) mark = mood === 'sleep' ? 'zZz'.slice(0, 1 + (Math.floor(t / 8) % 3)) : MARK[mood] ?? ''
+  const [hl, hr, body] = ARMS[arms]
+  const head = hl + eyes + hr
+  const top = hat ? [HAT, head] : [head]
+  const rows = sitting ? [BLANK, ...top, body] : [...top, body, legs]
+  const headRow = rows.indexOf(head)
+  const side = rows.map((_, i) => (i === headRow ? mark : i === headRow + 1 ? cup : '').padEnd(SIDE))
+  return { rows, side, headRow, hatRow: hat ? headRow - 1 : -1 }
+}
+
+// помощники: строки той же высоты, что спрайт; смотрят на Clawd (side — с какой они стороны)
+export function buddies(n: number, height: number, t: number, side: 'L' | 'R'): string[] {
+  const eyes = side === 'R' ? '▐▜█▜▌' : '▐▛█▛▌'
+  const legs = (i: number) => (Math.floor(t / 4 + i) % 2 ? ' ▘ ▝ ' : ' ▝ ▘ ')
+  return Array.from({ length: height }, (_, row) =>
+    Array.from({ length: n }, (_, i) =>
+      row === height - 2 ? eyes : row === height - 1 ? legs(i) : ' '.repeat(MINI)).join(' ') + ' ')
+}
+
+// снег: у каждой колонки своя фаза, хлопья ползут вниз раз в полсекунды
+export function snow(len: number, row: number, t: number, from: number): string {
+  let out = ''
+  for (let j = 0; j < len; j++) {
+    let h = Math.imul((from + j) ^ 0x9e3779b9, 0x85ebca6b)
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
+    h = (h ^ (h >>> 16)) >>> 0
+    const falling = h % 11 === 0 && (Math.floor(h / 11) + Math.floor(t / 5)) % 7 === row
+    out += falling ? ((h >> 8) % 3 === 0 ? '*' : '·') : ' '
+  }
+  return out
+}
+
+export const isMainHead = (head: unknown) => typeof head === 'string' && /refs\/heads\/(main|master)\s*$/.test(head)
+
+export const register: Register = on => {
+  let typingAt = -1e9
+  let lastPrompt = '' // для шуток Haiku: что просили в последний раз
+  let aiAt = -1e15
+  let cols = WALK // ширина дорожки; её знает только отрисовка, шаги берут отсюда
+
+  on('session.start', async ($, e, next) => {
+    const now = await $.clock.now()
+    const stored = (await $.store.get('memory')) as Memory | undefined
+    const mem = stored ?? freshMemory(now)
+    const date = new Date(now)
+    const hour = date.getHours()
+    const festive = isFestive(date)
+    const base = greetKey(stored ? now - stored.lastSeenAt : null, hour)
+    // в праздники здоровается по-новогоднему
+    const key: QuipKey | null =
+      base && festive ? (isNyEve(date) ? 'nyEve' : base === 'hello' || Math.random() < 0.4 ? base : 'nyGreet') : base
+    await update($, clawd, s => {
+      const n: Clawd = { ...INITIAL, ...s, quiet: mem.quiet, ai: mem.ai ?? true, night: hour < 5, festive }
+      return key ? speak(n, key, Math.random) : n
+    })
+    await $.store.set('memory', { ...mem, lastSeenAt: now })
+
+    $.command.register({
+      name: 'clawd',
+      description: 'Погладить Clawd. «тихо» / «говори» — реплики, «ии» — шутки от Haiku, «память» — что он помнит',
+      argumentHint: '[тихо|говори|ии|память]',
+      immediate: true,
+    })
+    $.clock.every(1000 / TPS, () => update($, clawd, s => step(s, Math.random, cols)))
+    return next(e)
+  })
+
+  // только главный цикл: ходы субагентов Clawd не замечает
+  on('turn.start', async ($, e, next) => {
+    const id = e.agentId
+    await update($, clawd, s => (id === undefined ? react(s, 'start', Math.random, cols) : agentStart(s, id, Math.random)))
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      const sig: Signal = e.reason === 'answer' ? 'answer' : e.reason === 'aborted' ? 'aborted' : 'error'
+      const before: Clawd = { ...INITIAL, ...(await read($, clawd)) }
+      await update($, clawd, s => react(s, sig, Math.random))
+      // иногда вместо заготовки — шутка от Haiku; ответ не ждём, реплика подменится, когда придёт
+      const now = await $.clock.now()
+      if (sig === 'answer' && before.ai && !before.quiet && now - aiAt > AI_EVERY && Math.random() < AI_CHANCE) {
+        aiAt = now
+        const prompt = aiAsk(lastPrompt, { ...INITIAL.turn, ...before.turn }, (before.t - before.busySince) / TPS)
+        void $.model
+          .complete({ model: 'haiku', system: AI_SYSTEM, prompt, maxTokens: 60, effort: 'low', timeoutMs: 8000 })
+          .then(r => {
+            const line = r.isAnswered ? cleanLine(r.text) : null
+            return line ? update($, clawd, s => say(s, line)) : undefined
+          })
+          .catch(() => undefined)
+      }
+    } else {
+      const id = e.agentId
+      await update($, clawd, s => agentEnd(s, id, Math.random))
+    }
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const kind = e.agentId === undefined ? classify(e.tool, e.tool === 'Bash' ? e.command : '') : null
+    if (!kind) return next(e)
+    const path = 'file_path' in e && typeof e.file_path === 'string' ? e.file_path : ''
+    let onMain = false
+    // коммит прямо в main/master? Ветку берём из .git/HEAD; не вышло — считаем, что нет
+    if (kind === 'commit') {
+      try {
+        const root = (await $.session.repo())?.root
+        onMain = !!root && isMainHead(await $.fs.read(`${root}/.git/HEAD`))
+      } catch {}
+    }
+    await update($, clawd, s => toolStart(s, kind, Math.random, path, onMain)).catch(() => undefined)
+    const r = await next(e)
+    const failed = r.isError === true || r.deny !== undefined
+    await update($, clawd, s => toolEnd(s, kind, failed, Math.random)).catch(() => undefined)
+    return r
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const now = await $.clock.now()
+    const stored = ((await $.store.get('memory')) as Memory | undefined) ?? freshMemory(now)
+    const day = dayKey(now)
+    const counts = !e.text.trim().startsWith('/')
+    if (counts) lastPrompt = e.text.trim()
+    // shortcut: счётчик без ifVersion, в двух сессиях сразу может потерять промпт — для шутки неважно
+    const mem: Memory = {
+      ...stored, lastSeenAt: now, day,
+      today: (stored.day === day ? stored.today : 0) + (counts ? 1 : 0),
+      total: stored.total + (counts ? 1 : 0),
+    }
+    await $.store.set('memory', mem)
+    const milestone = counts && MILESTONES.includes(mem.today) ? `это уже ${mem.today}-й промпт за сегодня` : null
+    await update($, clawd, s => ({ ...onPrompt(s, e.text, milestone, Math.random), night: new Date(now).getHours() < 5, festive: isFestive(new Date(now)) }))
+    return next(e)
+  })
+
+  // пока ты печатаешь, Clawd останавливается и смотрит; не чаще раза в секунду
+  on('prompt.edit', ($, e, next) => {
+    const now = performance.now()
+    if (now - typingAt > 1000) {
+      typingAt = now
+      void update($, clawd, s => react(s, 'typing', Math.random)).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  on('command.run', { command: 'clawd' }, async ($, e) => {
+    const arg = e.args.trim().toLowerCase()
+    const now = await $.clock.now()
+    const mem = ((await $.store.get('memory')) as Memory | undefined) ?? freshMemory(now)
+    if (/^(тихо|quiet|mute|говори|loud|unmute)$/.test(arg)) {
+      const quiet = /^(тихо|quiet|mute)$/.test(arg)
+      await $.store.set('memory', { ...mem, quiet })
+      await update($, clawd, s => ({ ...INITIAL, ...s, quiet, say: '' }))
+      return { text: quiet ? 'Clawd молчит, но гуляет. «/clawd говори» — вернуть реплики' : 'Clawd снова болтает' }
+    }
+    if (/^(ии|ai)$/.test(arg)) {
+      const ai = !(mem.ai ?? true)
+      await $.store.set('memory', { ...mem, ai })
+      await update($, clawd, s => ({ ...INITIAL, ...s, ai }))
+      return { text: ai ? 'Шутки от Haiku включены: изредка, после ответа' : 'Шутки от Haiku выключены, только заготовки' }
+    }
+    if (/^(память|stats|стата)$/.test(arg)) {
+      const since = new Date(mem.firstSeenAt).toLocaleDateString('ru-RU')
+      return { text: `Clawd помнит: сегодня промптов ${mem.today}, всего ${mem.total}, гладили ${mem.pets} раз, знакомы с ${since}` }
+    }
+    if (arg && !/^(pet|погладить)$/.test(arg)) return { text: 'Использование: /clawd [тихо|говори|ии|память]' }
+    const pets = mem.pets + 1
+    await $.store.set('memory', { ...mem, pets })
+    await update($, clawd, s => react(s, 'pet', Math.random))
+    return { text: `Clawd доволен (гладили ${pets} раз)` }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const avail = e.props.bodyColumns - 1 // колонка слева — под полоску фокуса кнопки
+    // совсем тесно — сворачивается и не мешает
+    if (e.props.hasSurvey || e.props.maxRows < 3 || avail < SPRITE + SIDE + 1) return next(e)
+    cols = avail - SPRITE - SIDE - 1 // 0 — стоит на месте
+    const s: Clawd = { ...INITIAL, ...(await read($, clawd)) }
+    const x = Math.min(s.x, cols)
+    const walking = isWalking(s)
+    const { rows, side, headRow, hatRow } = pose(s, walking, s.festive && e.props.maxRows >= 4)
+    const bodyRow = headRow + 1
+    const { Box, Text, Button } = $.ui.resolve(e)
+
+    // помощники идут следом: сзади по ходу, а если там тесно — с другой стороны
+    let n = Math.min(s.crew.length, 3)
+    const behind: 'L' | 'R' = walking && s.target > s.x ? 'L' : 'R'
+    const room = (w: 'L' | 'R') => (w === 'L' ? x : cols - x)
+    while (n > 0 && n * (MINI + 1) > room(behind) && n * (MINI + 1) > room(behind === 'L' ? 'R' : 'L')) n--
+    const bSide: 'L' | 'R' = n * (MINI + 1) <= room(behind) ? behind : behind === 'L' ? 'R' : 'L'
+    const crew = n ? buddies(n, rows.length, s.t, bSide) : rows.map(() => '')
+    const crewW = crew[0]?.length ?? 0
+
+    // реплика печатается по букве с той стороны, где больше места; не влезает — молчит
+    const bubble = s.say ? '💬 ' + s.say.slice(0, s.t - s.sayAt).padEnd(s.say.length) + ' ' : ''
+    const free = (w: 'L' | 'R') => room(w) - (n && bSide === w ? crewW : 0)
+    const order: ('L' | 'R')[] = x > cols / 2 ? ['L', 'R'] : ['R', 'L']
+    const where = bubble ? order.find(w => bubble.length <= free(w)) : undefined
+
+    const flakes = (len: number, row: number, from: number) => (s.festive ? snow(len, row, s.t, from) : ' '.repeat(len))
+    const left = rows.map((_, i) => {
+      const items = (i === bodyRow && where === 'L' ? bubble : '') + (bSide === 'L' ? crew[i] ?? '' : '')
+      return flakes(x + 1 - items.length, i, 0) + items
+    })
+    const right = rows.map((_, i) => {
+      const items = (bSide === 'R' ? crew[i] ?? '' : '') + (i === bodyRow && where === 'R' ? bubble : '')
+      const rest = Math.max(0, cols - x - items.length - 1)
+      return (side[i] ?? '') + items + flakes(rest, i, x + SPRITE + SIDE + 2 + items.length)
+    })
+
+    return (
+      <Box mono>
+        <Box flexDirection="column">
+          {left.map((l, i) => <Text key={'l' + i} dimColor>{l}</Text>)}
+        </Box>
+        <Button key="clawd" plain label="Clawd" onPress={() => update($, clawd, st => poke(st, Math.random, cols))}>
+          <Box flexDirection="column">
+            {rows.map((r, i) =>
+              i === hatRow
+                ? <Text key={'c' + i} color="#d42426">{r.slice(0, -1)}<Text color="#ffffff">{r.slice(-1)}</Text></Text>
+                : <Text key={'c' + i} color="claude">{r}</Text>)}
+          </Box>
+        </Button>
+        <Box flexDirection="column">
+          {right.map((r, i) => <Text key={'r' + i} dimColor>{r}</Text>)}
+        </Box>
+      </Box>
+    )
+  })
+}
