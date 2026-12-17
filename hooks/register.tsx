@@ -42,7 +42,7 @@ export const INITIAL: Clawd = {
   lastSeen: 0, restUntil: 20, watchUntil: 0, say: '', sayAt: 0, recent: [], blinkAt: 30,
   quiet: false, ai: true, night: false, act: '', actUntil: 0, pokes: 0, pokeAt: -1e9,
   turn: { edits: 0, files: 0, paths: [], bash: 0, reads: 0, fails: 0, red: 0, agents: 0 },
-  crew: [], season: '', ctx: 0, limitSaid: [],
+  crew: [], season: '', ctx: 0, limitSaid: [], tokens: 0, tokLvl: 0, wins: 0, winWeek: '',
 }
 
 export const isFestive = (d: Date) => (d.getMonth() === 11 && d.getDate() >= 20) || (d.getMonth() === 0 && d.getDate() <= 10)
@@ -272,7 +272,9 @@ export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 // лимиты: подкалывает, если сжёг быстро (темп ≥ 40%/ч — всё уйдёт меньше чем за 2,5 ч),
 // и на 80/95% пятичасового и 70/90% недельного окна; каждый порог окна — один раз
 export function limitNote(prev: Clawd, limits: readonly Limit[], now: number, rnd: Rnd): Clawd {
-  const s: Clawd = { ...INITIAL, ...prev }
+  let s: Clawd = { ...INITIAL, ...prev }
+  const wk = limits.find(l => l.kind === 'seven_day')?.resetsAt ?? ''
+  if (wk !== s.winWeek) s = { ...s, winWeek: wk, wins: 0 } // новая неделя — счёт заново
   const mark = (k: string): Clawd => ({ ...s, limitSaid: [k, ...s.limitSaid].slice(0, 12) })
   const five = limits.find(l => l.kind === 'five_hour')
   if (five) {
@@ -287,7 +289,9 @@ export function limitNote(prev: Clawd, limits: readonly Limit[], now: number, rn
       const vars = { p: String(Math.round(p)), t: spent ? fmtDur(spent) : '', r: left !== null ? fmtDur(left) : 'пару часов' }
       const key: QuipKey | null = fast ? 'limitFast' : level === 95 ? 'limit95' : level === 80 ? 'limit80' : null
       const m = mark(k)
-      return key ? sayFrom(level === 95 ? feel(m, 'scared', 3) : m, key, rnd, vars) : m
+      if (level === 95) m.wins += 1
+      const eaten = level === 95 && !fast && m.wins >= 2
+      return key ? sayFrom(level === 95 ? feel(m, 'scared', 3) : m, eaten ? 'limitEaten' : key, rnd, { ...vars, n: String(m.wins) }) : m
     }
   }
   const week = limits.find(l => l.kind === 'seven_day')
@@ -298,6 +302,18 @@ export function limitNote(prev: Clawd, limits: readonly Limit[], now: number, rn
     if (level && !s.limitSaid.includes(k)) return sayFrom(mark(k), 'limitWeek', rnd, { p: String(Math.round(p)) })
   }
   return s
+}
+
+const TOK_LEVELS = [200e3, 500e3, 1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6]
+const fmtTok = (n: number) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)} млн` : `${Math.round(n / 1e3)} тыс`).replace('.', ',')
+
+// после ответа: токенов потрачено за сессию; на каждой новой вехе напоминает, чьи это деньги
+export function tokenNote(prev: Clawd, add: number, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev }
+  const tokens = s.tokens + Math.max(0, add)
+  const lvl = TOK_LEVELS.filter(l => tokens >= l).length
+  const next = { ...s, tokens, tokLvl: Math.max(s.tokLvl, lvl) }
+  return lvl > s.tokLvl ? sayFrom(next, 'tokens', rnd, { k: fmtTok(tokens) }) : next
 }
 
 const CTX_LEVELS = [90, 75, 50]
@@ -531,7 +547,10 @@ export const register: Register = on => {
       const id = e.agentId
       await update($, clawd, s => agentEnd(s, id, Math.random))
     }
-    return next(e)
+    const res = await next(e)
+    const u = e.agentId === undefined ? res?.usage : undefined
+    if (u) await update($, clawd, s => tokenNote(s, u.input_tokens + u.output_tokens, Math.random))
+    return res
   })
 
   on('tool.call', async ($, e, next) => {

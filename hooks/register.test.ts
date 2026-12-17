@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
-  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, contextNote, fmtDur, greetKey, limitNote, HATS, bats, isFestive, isHalloween, seasonOf, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
+  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, contextNote, fmtDur, greetKey, limitNote, tokenNote, HATS, bats, isFestive, isHalloween, seasonOf, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
   toolEnd, toolStart, turnFact,
 } from './register'
 import { Q } from './quips'
@@ -246,9 +246,24 @@ test('лимиты: быстро сжёг — подколка, медленно
   // 55% за 4 часа — нормальный темп, молчит
   expect(limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 55, resetsAt: at(1) }], now, () => 0).say).toBe('')
   // 96% медленно — пугается, говорит, когда сброс
-  s = limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 96, resetsAt: at(0.5) }], now, () => 0.4)
+  s = limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 96, resetsAt: at(0.5) }], now, () => 0.1)
   expect(s.mood).toBe('scared')
   expect(s.say).toBe('лимит почти всё. Обновится через 30 мин')
+  // второй съеденный за неделю пятичасовой — считает вслух
+  const wk = { kind: 'seven_day', percentUsed: 10, resetsAt: at(48) }
+  let e = limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 96, resetsAt: at(4.5) }, wk], now, () => 0.9)
+  expect(e.wins).toBe(1)
+  e = limitNote(e, [{ kind: 'five_hour', percentUsed: 96, resetsAt: at(0.5) }, wk], now, () => 0)
+  expect(e.wins).toBe(2)
+  expect(e.say).toBe('2 пятичасовых за неделю. Ипотека подождёт')
+  // новая неделя — счёт заново
+  expect(limitNote(e, [{ ...wk, resetsAt: at(200) }], now, () => 0).wins).toBe(0)
+  // токены: молчит до первой вехи, потом напоминает, чей кошелёк
+  let k = tokenNote(INITIAL, 150_000, () => 0)
+  expect(k.say).toBe('')
+  k = tokenNote(k, 100_000, () => 0)
+  expect(k.say).toBe('250 тыс токенов. Твоя карта уже вспотела')
+  expect(tokenNote(k, 10_000, () => 0).say).toBe(k.say)
   // недельный
   expect(limitNote(INITIAL, [{ kind: 'seven_day', percentUsed: 72, resetsAt: at(48) }], now, () => 0).say)
     .toBe('недельный лимит 72%, а неделя не кончилась')
