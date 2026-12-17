@@ -59,8 +59,6 @@ export type Memory = {
   quiet: boolean
   ai?: boolean // нет в памяти старых версий — считаем включённым
   holiday?: 'auto' | 'ny' | 'halloween' | 'off' // праздники по дате, вручную или выключены
-  renew?: { day: number; month?: number } // продление подписки: день месяца, month (0–11) — раз в год
-  renewSaid?: string // последнее напоминание: дата продления:порог
 }
 
 declare module 'claude-code' {

@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
-  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, contextNote, fmtDur, greetKey, limitNote, nextRenewal, renewNote, sayRenew, HATS, bats, isFestive, isHalloween, seasonOf, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
+  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, contextNote, fmtDur, greetKey, limitNote, HATS, bats, isFestive, isHalloween, seasonOf, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
   toolEnd, toolStart, turnFact,
 } from './register'
 import { Q } from './quips'
@@ -254,23 +254,6 @@ test('лимиты: быстро сжёг — подколка, медленно
     .toBe('недельный лимит 72%, а неделя не кончилась')
   expect(limitNote(INITIAL, [], now, () => 0).say).toBe('')
   expect(fmtDur(80 * 60_000)).toBe('1 ч 20 мин')
-})
-
-test('подписка: даты продления и напоминания по одному разу', async () => {
-  const d = (y: number, m: number, day: number) => new Date(y, m, day, 15).getTime()
-  expect(nextRenewal({ day: 20 }, d(2026, 11, 17)).getDate()).toBe(20)
-  expect(nextRenewal({ day: 10 }, d(2026, 11, 17)).getMonth()).toBe(0) // уже прошло — следующий месяц (январь)
-  expect(nextRenewal({ day: 31 }, d(2027, 1, 10)).getDate()).toBe(28) // в феврале — последний день
-  expect(nextRenewal({ day: 15, month: 0 }, d(2026, 11, 17)).getFullYear()).toBe(2027)
-  expect(renewNote({ day: 30 }, undefined, d(2026, 11, 17))).toBe(null) // 13 дней — рано
-  const r7 = renewNote({ day: 22 }, undefined, d(2026, 11, 17))
-  expect(r7?.key).toBe('renew7')
-  expect(r7?.d).toBe('5 дней')
-  expect(renewNote({ day: 22 }, r7?.mark, d(2026, 11, 18))).toBe(null) // уже напоминал на этом пороге
-  expect(renewNote({ day: 22 }, r7?.mark, d(2026, 11, 20))?.key).toBe('renew3')
-  expect(renewNote({ day: 22 }, undefined, d(2026, 11, 21))?.key).toBe('renew1')
-  expect(renewNote({ day: 22 }, undefined, d(2026, 11, 22))?.key).toBe('renew0')
-  expect(sayRenew(INITIAL, 'renew3', '2 дня', () => 0).say).toBe('через 2 дня оплата. Проверь карту')
 })
 
 test('все фразы короткие', async () => {

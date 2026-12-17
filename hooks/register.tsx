@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { Act, Clawd, Memory, Mood, Season, TurnStats } from '../types'
-import { FACTS, Q, plural } from './quips'
+import { FACTS, Q } from './quips'
 import type { QuipKey } from './quips'
 
 
@@ -254,8 +254,6 @@ export function agentEnd(prev: Clawd, id: string, rnd: Rnd): Clawd {
   return n.crew.length === 0 && rnd() < 0.5 ? speak(n, 'buddyBye', rnd) : n
 }
 
-const DAY = 24 * HOUR
-
 export const fmtDur = (ms: number) => {
   const m = Math.max(1, Math.round(ms / 60_000))
   const h = Math.floor(m / 60)
@@ -301,34 +299,6 @@ export function limitNote(prev: Clawd, limits: readonly Limit[], now: number, rn
   }
   return s
 }
-
-// ближайшая дата продления (полночь, местное время); день 31 в коротком месяце — последний день
-export function nextRenewal(renew: { day: number; month?: number }, now: number): Date {
-  const d = new Date(now)
-  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate())
-  const at = (y: number, m: number) => new Date(y, m, Math.min(renew.day, new Date(y, m + 1, 0).getDate()))
-  if (renew.month !== undefined) {
-    const c = at(today.getFullYear(), renew.month)
-    return c < today ? at(today.getFullYear() + 1, renew.month) : c
-  }
-  const c = at(today.getFullYear(), today.getMonth())
-  return c < today ? at(today.getFullYear(), today.getMonth() + 1) : c
-}
-
-// напоминание о продлении: за 7, 3, 1 день и в день оплаты, каждое один раз
-export function renewNote(renew: { day: number; month?: number }, said: string | undefined, now: number) {
-  const due = nextRenewal(renew, now)
-  const d = new Date(now)
-  const days = Math.round((due.getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / DAY)
-  const thr = days === 0 ? 0 : days === 1 ? 1 : days <= 3 ? 3 : days <= 7 ? 7 : null
-  if (thr === null) return null
-  const mark = `${dayKey(due.getTime())}:${thr}`
-  if (said === mark) return null
-  const key: QuipKey = thr === 0 ? 'renew0' : thr === 1 ? 'renew1' : thr === 3 ? 'renew3' : 'renew7'
-  return { key, mark, d: `${days} ${plural(days, 'день', 'дня', 'дней')}` }
-}
-
-export const sayRenew = (s: Clawd, key: QuipKey, d: string, rnd: Rnd) => sayFrom({ ...INITIAL, ...s }, key, rnd, { d })
 
 const CTX_LEVELS = [90, 75, 50]
 
@@ -513,15 +483,12 @@ export const register: Register = on => {
       const n: Clawd = { ...INITIAL, ...s, quiet: mem.quiet, ai: mem.ai ?? true, night: hour < 5, season }
       return key ? speak(n, key, Math.random) : n
     })
-    // напоминание о продлении подписки важнее приветствия
-    const rn = mem.renew ? renewNote(mem.renew, mem.renewSaid, now) : null
-    if (rn) await update($, clawd, s => sayRenew(s, rn.key, rn.d, Math.random))
-    await $.store.set('memory', { ...mem, lastSeenAt: now, renewSaid: rn ? rn.mark : mem.renewSaid })
+    await $.store.set('memory', { ...mem, lastSeenAt: now })
 
     $.command.register({
       name: 'clawd',
       description: 'Погладить Clawd. «тихо»/«говори», «ии» — Haiku, «ёлка»/«хэллоуин»/«праздники», «память»',
-      argumentHint: '[тихо|говори|ии|ёлка|хэллоуин|праздники|подписка|память]',
+      argumentHint: '[тихо|говори|ии|ёлка|хэллоуин|праздники|память]',
       immediate: true,
     })
     $.clock.every(1000 / TPS, () => update($, clawd, s => step(s, Math.random, cols)))
@@ -598,11 +565,9 @@ export const register: Register = on => {
       today: (stored.day === day ? stored.today : 0) + (counts ? 1 : 0),
       total: stored.total + (counts ? 1 : 0),
     }
-    const rn = mem.renew ? renewNote(mem.renew, mem.renewSaid, now) : null
-    await $.store.set('memory', rn ? { ...mem, renewSaid: rn.mark } : mem)
+    await $.store.set('memory', mem)
     const milestone = counts && MILESTONES.includes(mem.today) ? `это уже ${mem.today}-й промпт за сегодня` : null
     await update($, clawd, s => ({ ...onPrompt(s, e.text, milestone, Math.random), night: new Date(now).getHours() < 5, season: seasonOf(new Date(now), stored.holiday) }))
-    if (rn) await update($, clawd, s => sayRenew(s, rn.key, rn.d, Math.random))
     return next(e)
   })
 
@@ -635,26 +600,6 @@ export const register: Register = on => {
       const text = { auto: 'праздники снова по календарю', off: 'праздники выключены', ny: 'новогодний режим включён', halloween: 'хэллоуин включён' }
       return { text: `Clawd: ${text[holiday]}` }
     }
-    const sub = /^подписка(?:\s+(.+))?$/.exec(arg)
-    if (sub) {
-      const v = sub[1]?.trim() ?? ''
-      const when = (r: { day: number; month?: number }) =>
-        `${r.month === undefined ? `${r.day}-го числа каждый месяц` : `${r.day}.${String(r.month + 1).padStart(2, '0')} каждый год`}, ближайшее — ${nextRenewal(r, now).toLocaleDateString('ru-RU')}`
-      if (!v)
-        return { text: mem.renew ? `Продление: ${when(mem.renew)}` : 'Когда продление? /clawd подписка 15 — каждый месяц, /clawd подписка 15.01 — раз в год' }
-      if (/^(выкл|нет|off)$/.test(v)) {
-        await $.store.set('memory', { ...mem, renew: undefined, renewSaid: undefined })
-        return { text: 'Clawd больше не напоминает о подписке' }
-      }
-      const m = /^(\d{1,2})(?:\.(\d{1,2}))?$/.exec(v)
-      const day = Number(m?.[1])
-      const month = m?.[2] === undefined ? undefined : Number(m[2]) - 1
-      if (!m || day < 1 || day > 31 || (month !== undefined && (month < 0 || month > 11)))
-        return { text: 'Не понял дату. Пример: /clawd подписка 15 или /clawd подписка 15.01' }
-      const renew = month === undefined ? { day } : { day, month }
-      await $.store.set('memory', { ...mem, renew, renewSaid: undefined })
-      return { text: `Запомнил: продление ${when(renew)}. Напомню за неделю, за 3 дня, накануне и в день оплаты` }
-    }
     if (/^(ии|ai)$/.test(arg)) {
       const ai = !(mem.ai ?? true)
       await $.store.set('memory', { ...mem, ai })
@@ -665,7 +610,7 @@ export const register: Register = on => {
       const since = new Date(mem.firstSeenAt).toLocaleDateString('ru-RU')
       return { text: `Clawd помнит: сегодня промптов ${mem.today}, всего ${mem.total}, гладили ${mem.pets} раз, знакомы с ${since}` }
     }
-    if (arg && !/^(pet|погладить)$/.test(arg)) return { text: 'Использование: /clawd [тихо|говори|ии|ёлка|хэллоуин|праздники|подписка|память]' }
+    if (arg && !/^(pet|погладить)$/.test(arg)) return { text: 'Использование: /clawd [тихо|говори|ии|ёлка|хэллоуин|праздники|память]' }
     const pets = mem.pets + 1
     await $.store.set('memory', { ...mem, pets })
     await update($, clawd, s => react(s, 'pet', Math.random))

@@ -48,14 +48,12 @@ walks, reacts to the session and teases the user. UI text and quips are Russian.
 - Context quips at 50/75/90 %, relief after `/compact` drops it below 30 %.
 - Rate limits (`usage.rateLimits`): five-hour window teased when burnt at >= 40 %/h, else at 80/95 %;
   weekly at 70/90 %. Each window+threshold once (`limitSaid`).
-- Subscription renewal is not exposed by the engine: the user sets it via `/clawd подписка 15|15.01`;
-  reminders at 7/3/1/0 days, once each (`renewSaid` in `Memory`).
 
 ## Quips
 
 - Russian, at most ~45 characters (longer ones are skipped when they do not fit).
 - Teasing but friendly: no profanity, no insults.
-- Placeholders: `{p}` percent, `{t}` time spent, `{r}` time to reset, `{d}` days left.
+- Placeholders: `{p}` percent, `{t}` time spent, `{r}` time to reset.
 - A test fails if any quip is longer than 46 characters.
 
 ## Repo
