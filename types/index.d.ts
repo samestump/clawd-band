@@ -15,6 +15,9 @@ export type TurnStats = {
   agents: number
 }
 
+// праздничный режим: '' — обычные дни
+export type Season = '' | 'ny' | 'halloween'
+
 export type Clawd = {
   t: number // тики с начала сессии
   x: number // 0..ширина дорожки (зависит от терминала)
@@ -40,7 +43,9 @@ export type Clawd = {
   pokeAt: number
   turn: TurnStats
   crew: string[] // agentId работающих сейчас субагентов
-  festive: boolean // новогодний сезон: 20 декабря — 10 января
+  limitSaid: string[] // о каких порогах лимитов уже сказал (окно:порог)
+  ctx: number // о каком заполнении контекста уже сказал: 0, 50, 75, 90
+  season: Season // Новый год: 20.12–10.01, Хэллоуин: 24.10–01.11
 }
 
 // то, что Clawd помнит между сессиями ($.store)
@@ -53,6 +58,9 @@ export type Memory = {
   pets: number
   quiet: boolean
   ai?: boolean // нет в памяти старых версий — считаем включённым
+  holiday?: 'auto' | 'ny' | 'halloween' | 'off' // праздники по дате, вручную или выключены
+  renew?: { day: number; month?: number } // продление подписки: день месяца, month (0–11) — раз в год
+  renewSaid?: string // последнее напоминание: дата продления:порог
 }
 
 declare module 'claude-code' {

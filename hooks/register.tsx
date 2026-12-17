@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Act, Clawd, Memory, Mood, TurnStats } from '../types'
-import { FACTS, Q } from './quips'
+import type { Act, Clawd, Memory, Mood, Season, TurnStats } from '../types'
+import { FACTS, Q, plural } from './quips'
 import type { QuipKey } from './quips'
 
 
@@ -11,8 +11,8 @@ const WALK = 16 // ширина дорожки
 const SLEEP_T = 180 * TPS // 3 минуты без дела — засыпает
 const LONG_T = 90 * TPS // ход дольше 90с — жалуется
 const SAY_HOLD = 6 * TPS // реплика висит 6с после того, как допечатана
-const AI_EVERY = 3 * 60_000 // не чаще раза в 3 минуты
-const AI_CHANCE = 0.35 // и не после каждого ответа
+const AI_EVERY = 60_000 // не чаще раза в минуту
+const AI_CHANCE = 0.6 // и не после каждого ответа
 const AI_SYSTEM = [
   'Ты Clawd — маленький оранжевый пиксельный персонаж, живёшь над строкой ввода в терминале Claude Code.',
   'Напиши ОДНУ короткую дружескую подколку пользователю по-русски: про то, что он попросил, и как прошёл ход.',
@@ -42,11 +42,19 @@ export const INITIAL: Clawd = {
   lastSeen: 0, restUntil: 20, watchUntil: 0, say: '', sayAt: 0, recent: [], blinkAt: 30,
   quiet: false, ai: true, night: false, act: '', actUntil: 0, pokes: 0, pokeAt: -1e9,
   turn: { edits: 0, files: 0, paths: [], bash: 0, reads: 0, fails: 0, red: 0, agents: 0 },
-  crew: [], festive: false,
+  crew: [], season: '', ctx: 0, limitSaid: [],
 }
 
 export const isFestive = (d: Date) => (d.getMonth() === 11 && d.getDate() >= 20) || (d.getMonth() === 0 && d.getDate() <= 10)
 const isNyEve = (d: Date) => (d.getMonth() === 11 && d.getDate() === 31) || (d.getMonth() === 0 && d.getDate() <= 2)
+export const isHalloween = (d: Date) => (d.getMonth() === 9 && d.getDate() >= 24) || (d.getMonth() === 10 && d.getDate() <= 1)
+
+// какой праздник сейчас: по дате или как выбрали в /clawd
+export function seasonOf(d: Date, mode: Memory['holiday'] = 'auto'): Season {
+  if (mode === 'ny' || mode === 'halloween') return mode
+  if (mode === 'off') return ''
+  return isFestive(d) ? 'ny' : isHalloween(d) ? 'halloween' : ''
+}
 
 // самый интересный факт хода (в конце списка FACTS — важнее)
 export function turnFact(t: TurnStats, secs: number, rnd: Rnd): string | null {
@@ -122,7 +130,7 @@ export function step(prev: Clawd, rnd: Rnd, cols = WALK): Clawd {
         s = { ...s, act, actUntil: until, restUntil: until }
         if (!s.say && rnd() < 0.5) s = speak(s, act, rnd)
       } else if (!s.say && rnd() < (work ? 0.3 : 0.6))
-        s = speak(s, work ? 'work' : s.festive && rnd() < 0.4 ? 'newyear' : s.night && rnd() < 0.5 ? 'night' : 'idle', rnd)
+        s = speak(s, work ? 'work' : s.season && rnd() < 0.4 ? (s.season === 'ny' ? 'newyear' : 'halloween') : s.night && rnd() < 0.5 ? 'night' : 'idle', rnd)
     }
   }
   return s
@@ -246,6 +254,100 @@ export function agentEnd(prev: Clawd, id: string, rnd: Rnd): Clawd {
   return n.crew.length === 0 && rnd() < 0.5 ? speak(n, 'buddyBye', rnd) : n
 }
 
+const DAY = 24 * HOUR
+
+export const fmtDur = (ms: number) => {
+  const m = Math.max(1, Math.round(ms / 60_000))
+  const h = Math.floor(m / 60)
+  return h ? (m % 60 ? `${h} ч ${m % 60} мин` : `${h} ч`) : `${m} мин`
+}
+
+// реплика с подстановками {p}, {t}, {r}, {d}
+function sayFrom(s: Clawd, key: QuipKey, rnd: Rnd, vars: Record<string, string>): Clawd {
+  const lines: string[] = Q[key]
+  const line = lines[Math.floor(rnd() * lines.length)]
+  return line ? say(s, line.replace(/\{(\w)\}/g, (_, k: string) => vars[k] ?? '')) : s
+}
+
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+
+// лимиты: подкалывает, если сжёг быстро (темп ≥ 40%/ч — всё уйдёт меньше чем за 2,5 ч),
+// и на 80/95% пятичасового и 70/90% недельного окна; каждый порог окна — один раз
+export function limitNote(prev: Clawd, limits: readonly Limit[], now: number, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev }
+  const mark = (k: string): Clawd => ({ ...s, limitSaid: [k, ...s.limitSaid].slice(0, 12) })
+  const five = limits.find(l => l.kind === 'five_hour')
+  if (five) {
+    const p = five.percentUsed
+    const level = p >= 95 ? 95 : p >= 80 ? 80 : p >= 50 ? 50 : 0
+    const k = `5h:${five.resetsAt ?? ''}:${level}`
+    if (level && !s.limitSaid.includes(k)) {
+      const reset = five.resetsAt ? Date.parse(five.resetsAt) : NaN
+      const left = Number.isNaN(reset) ? null : Math.max(0, reset - now)
+      const spent = left === null ? null : Math.max(60_000, 5 * HOUR - left)
+      const fast = spent !== null && p / (spent / HOUR) >= 40
+      const vars = { p: String(Math.round(p)), t: spent ? fmtDur(spent) : '', r: left !== null ? fmtDur(left) : 'пару часов' }
+      const key: QuipKey | null = fast ? 'limitFast' : level === 95 ? 'limit95' : level === 80 ? 'limit80' : null
+      const m = mark(k)
+      return key ? sayFrom(level === 95 ? feel(m, 'scared', 3) : m, key, rnd, vars) : m
+    }
+  }
+  const week = limits.find(l => l.kind === 'seven_day')
+  if (week) {
+    const p = week.percentUsed
+    const level = p >= 90 ? 90 : p >= 70 ? 70 : 0
+    const k = `7d:${week.resetsAt ?? ''}:${level}`
+    if (level && !s.limitSaid.includes(k)) return sayFrom(mark(k), 'limitWeek', rnd, { p: String(Math.round(p)) })
+  }
+  return s
+}
+
+// ближайшая дата продления (полночь, местное время); день 31 в коротком месяце — последний день
+export function nextRenewal(renew: { day: number; month?: number }, now: number): Date {
+  const d = new Date(now)
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate())
+  const at = (y: number, m: number) => new Date(y, m, Math.min(renew.day, new Date(y, m + 1, 0).getDate()))
+  if (renew.month !== undefined) {
+    const c = at(today.getFullYear(), renew.month)
+    return c < today ? at(today.getFullYear() + 1, renew.month) : c
+  }
+  const c = at(today.getFullYear(), today.getMonth())
+  return c < today ? at(today.getFullYear(), today.getMonth() + 1) : c
+}
+
+// напоминание о продлении: за 7, 3, 1 день и в день оплаты, каждое один раз
+export function renewNote(renew: { day: number; month?: number }, said: string | undefined, now: number) {
+  const due = nextRenewal(renew, now)
+  const d = new Date(now)
+  const days = Math.round((due.getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / DAY)
+  const thr = days === 0 ? 0 : days === 1 ? 1 : days <= 3 ? 3 : days <= 7 ? 7 : null
+  if (thr === null) return null
+  const mark = `${dayKey(due.getTime())}:${thr}`
+  if (said === mark) return null
+  const key: QuipKey = thr === 0 ? 'renew0' : thr === 1 ? 'renew1' : thr === 3 ? 'renew3' : 'renew7'
+  return { key, mark, d: `${days} ${plural(days, 'день', 'дня', 'дней')}` }
+}
+
+export const sayRenew = (s: Clawd, key: QuipKey, d: string, rnd: Rnd) => sayFrom({ ...INITIAL, ...s }, key, rnd, { d })
+
+const CTX_LEVELS = [90, 75, 50]
+
+// после хода: контекст перевалил за новый порог — жалуется; сжали — радуется
+export function contextNote(prev: Clawd, pct: number, rnd: Rnd): Clawd {
+  const s: Clawd = { ...INITIAL, ...prev }
+  const level = CTX_LEVELS.find(l => pct >= l) ?? 0
+  if (level < s.ctx) {
+    const n: Clawd = { ...s, ctx: level }
+    return s.ctx >= 75 && pct < 30 ? speak(n, 'ctxFresh', rnd) : n
+  }
+  if (level === s.ctx) return s
+  const key: QuipKey = level === 90 ? 'ctx90' : level === 75 ? 'ctx75' : 'ctx50'
+  const lines: string[] = Q[key]
+  const line = (lines[Math.floor(rnd() * lines.length)] ?? '').replace('{p}', String(Math.round(pct)))
+  const n: Clawd = { ...(level === 90 ? feel(s, 'scared', 3) : s), ctx: level }
+  return line ? say(n, line) : n
+}
+
 export function promptKey(text: string): QuipKey | null {
   const t = text.trim().toLowerCase()
   if (!t || t.startsWith('/')) return null
@@ -307,13 +409,14 @@ const ARMS = {
 } as const
 const MARK: Partial<Record<Mood, string>> = { love: '<3', happy: '*', scared: '!!', error: '!', sad: '..', grumpy: '#' }
 
-// новогодняя шапка над головой: красная, с белым помпоном в последней клетке
-export const HAT = '  ▄███▀▀●'
+// шапки над головой: новогодняя (красная, белый помпон в последней клетке) и ведьмина
+export const HATS = { ny: '  ▄███▀▀●', halloween: ' ▂▄▟█▙▄▂ ' } as const
+export const HAT = HATS.ny
 // помощник-субагент: маленький Clawd на две нижние строки
 const MINI = 5
 
 // кадр: строки спрайта (3, с шапкой 4), колонка справа и где голова/туловище
-export function pose(s: Clawd, walking: boolean, hat = false) {
+export function pose(s: Clawd, walking: boolean, hat: Season = '') {
   const { t, mood, act } = s
   const blink = t >= s.blinkAt && t < s.blinkAt + 2
   let eyes =
@@ -344,7 +447,7 @@ export function pose(s: Clawd, walking: boolean, hat = false) {
   if (!mark) mark = mood === 'sleep' ? 'zZz'.slice(0, 1 + (Math.floor(t / 8) % 3)) : MARK[mood] ?? ''
   const [hl, hr, body] = ARMS[arms]
   const head = hl + eyes + hr
-  const top = hat ? [HAT, head] : [head]
+  const top = hat ? [HATS[hat], head] : [head]
   const rows = sitting ? [BLANK, ...top, body] : [...top, body, legs]
   const headRow = rows.indexOf(head)
   const side = rows.map((_, i) => (i === headRow ? mark : i === headRow + 1 ? cup : '').padEnd(SIDE))
@@ -361,6 +464,17 @@ export function buddies(n: number, height: number, t: number, side: 'L' | 'R'): 
 }
 
 // снег: у каждой колонки своя фаза, хлопья ползут вниз раз в полсекунды
+// летучие мыши: летят влево и машут крыльями (^ / v)
+export function bats(len: number, row: number, t: number, from: number): string {
+  let out = ''
+  for (let j = 0; j < len; j++) {
+    let h = Math.imul((from + j + Math.floor(t / 3)) ^ Math.imul(row + 1, 0x27d4eb2d), 0x85ebca6b)
+    h = (h ^ (h >>> 15)) >>> 0
+    out += h % 97 === 0 ? (Math.floor(t / 2) % 2 ? 'v' : '^') : ' '
+  }
+  return out
+}
+
 export function snow(len: number, row: number, t: number, from: number): string {
   let out = ''
   for (let j = 0; j < len; j++) {
@@ -387,21 +501,27 @@ export const register: Register = on => {
     const mem = stored ?? freshMemory(now)
     const date = new Date(now)
     const hour = date.getHours()
-    const festive = isFestive(date)
+    const season = seasonOf(date, mem.holiday)
     const base = greetKey(stored ? now - stored.lastSeenAt : null, hour)
-    // в праздники здоровается по-новогоднему
+    // в праздники здоровается по-праздничному
+    const special: QuipKey =
+      season === 'ny' ? (isNyEve(date) ? 'nyEve' : 'nyGreet')
+      : date.getMonth() === 9 && date.getDate() === 31 ? 'hwNight' : 'hwGreet'
     const key: QuipKey | null =
-      base && festive ? (isNyEve(date) ? 'nyEve' : base === 'hello' || Math.random() < 0.4 ? base : 'nyGreet') : base
+      base && season ? (base === 'hello' || Math.random() < 0.4 ? base : special) : base
     await update($, clawd, s => {
-      const n: Clawd = { ...INITIAL, ...s, quiet: mem.quiet, ai: mem.ai ?? true, night: hour < 5, festive }
+      const n: Clawd = { ...INITIAL, ...s, quiet: mem.quiet, ai: mem.ai ?? true, night: hour < 5, season }
       return key ? speak(n, key, Math.random) : n
     })
-    await $.store.set('memory', { ...mem, lastSeenAt: now })
+    // напоминание о продлении подписки важнее приветствия
+    const rn = mem.renew ? renewNote(mem.renew, mem.renewSaid, now) : null
+    if (rn) await update($, clawd, s => sayRenew(s, rn.key, rn.d, Math.random))
+    await $.store.set('memory', { ...mem, lastSeenAt: now, renewSaid: rn ? rn.mark : mem.renewSaid })
 
     $.command.register({
       name: 'clawd',
-      description: 'Погладить Clawd. «тихо» / «говори» — реплики, «ии» — шутки от Haiku, «память» — что он помнит',
-      argumentHint: '[тихо|говори|ии|память]',
+      description: 'Погладить Clawd. «тихо»/«говори», «ии» — Haiku, «ёлка»/«хэллоуин»/«праздники», «память»',
+      argumentHint: '[тихо|говори|ии|ёлка|хэллоуин|праздники|подписка|память]',
       immediate: true,
     })
     $.clock.every(1000 / TPS, () => update($, clawd, s => step(s, Math.random, cols)))
@@ -419,10 +539,17 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       const sig: Signal = e.reason === 'answer' ? 'answer' : e.reason === 'aborted' ? 'aborted' : 'error'
       const before: Clawd = { ...INITIAL, ...(await read($, clawd)) }
-      await update($, clawd, s => react(s, sig, Math.random))
-      // иногда вместо заготовки — шутка от Haiku; ответ не ждём, реплика подменится, когда придёт
+      const reacted = await update($, clawd, s => react(s, sig, Math.random))
+      // контекст и лимиты — бесплатно, без разбивки
       const now = await $.clock.now()
-      if (sig === 'answer' && before.ai && !before.quiet && now - aiAt > AI_EVERY && Math.random() < AI_CHANCE) {
+      const usage = await $.session.usage().catch(() => null)
+      const c = usage?.context
+      const pct = c ? (c.percent ?? ((c.tokens ?? 0) / Math.max(1, c.window)) * 100) : 0
+      await update($, clawd, s => contextNote(s, pct, Math.random))
+      const after = await update($, clawd, s => limitNote(s, usage?.rateLimits ?? [], now, Math.random))
+      const ctxSpoke = after.say !== reacted.say
+      // иногда вместо заготовки — шутка от Haiku; ответ не ждём, реплика подменится, когда придёт
+      if (sig === 'answer' && !ctxSpoke && before.ai && !before.quiet && now - aiAt > AI_EVERY && Math.random() < AI_CHANCE) {
         aiAt = now
         const prompt = aiAsk(lastPrompt, { ...INITIAL.turn, ...before.turn }, (before.t - before.busySince) / TPS)
         void $.model
@@ -471,9 +598,11 @@ export const register: Register = on => {
       today: (stored.day === day ? stored.today : 0) + (counts ? 1 : 0),
       total: stored.total + (counts ? 1 : 0),
     }
-    await $.store.set('memory', mem)
+    const rn = mem.renew ? renewNote(mem.renew, mem.renewSaid, now) : null
+    await $.store.set('memory', rn ? { ...mem, renewSaid: rn.mark } : mem)
     const milestone = counts && MILESTONES.includes(mem.today) ? `это уже ${mem.today}-й промпт за сегодня` : null
-    await update($, clawd, s => ({ ...onPrompt(s, e.text, milestone, Math.random), night: new Date(now).getHours() < 5, festive: isFestive(new Date(now)) }))
+    await update($, clawd, s => ({ ...onPrompt(s, e.text, milestone, Math.random), night: new Date(now).getHours() < 5, season: seasonOf(new Date(now), stored.holiday) }))
+    if (rn) await update($, clawd, s => sayRenew(s, rn.key, rn.d, Math.random))
     return next(e)
   })
 
@@ -497,6 +626,35 @@ export const register: Register = on => {
       await update($, clawd, s => ({ ...INITIAL, ...s, quiet, say: '' }))
       return { text: quiet ? 'Clawd молчит, но гуляет. «/clawd говори» — вернуть реплики' : 'Clawd снова болтает' }
     }
+    if (/^(ёлка|елка|хэллоуин|хеллоуин|праздники)$/.test(arg)) {
+      const was = mem.holiday ?? 'auto'
+      const want = arg === 'праздники' ? (was === 'off' ? 'auto' : 'off') : arg.startsWith('х') ? 'halloween' : 'ny'
+      const holiday = arg === 'праздники' ? want : was === want ? 'auto' : want // повторно — обратно по календарю
+      await $.store.set('memory', { ...mem, holiday })
+      await update($, clawd, s => ({ ...INITIAL, ...s, season: seasonOf(new Date(now), holiday) }))
+      const text = { auto: 'праздники снова по календарю', off: 'праздники выключены', ny: 'новогодний режим включён', halloween: 'хэллоуин включён' }
+      return { text: `Clawd: ${text[holiday]}` }
+    }
+    const sub = /^подписка(?:\s+(.+))?$/.exec(arg)
+    if (sub) {
+      const v = sub[1]?.trim() ?? ''
+      const when = (r: { day: number; month?: number }) =>
+        `${r.month === undefined ? `${r.day}-го числа каждый месяц` : `${r.day}.${String(r.month + 1).padStart(2, '0')} каждый год`}, ближайшее — ${nextRenewal(r, now).toLocaleDateString('ru-RU')}`
+      if (!v)
+        return { text: mem.renew ? `Продление: ${when(mem.renew)}` : 'Когда продление? /clawd подписка 15 — каждый месяц, /clawd подписка 15.01 — раз в год' }
+      if (/^(выкл|нет|off)$/.test(v)) {
+        await $.store.set('memory', { ...mem, renew: undefined, renewSaid: undefined })
+        return { text: 'Clawd больше не напоминает о подписке' }
+      }
+      const m = /^(\d{1,2})(?:\.(\d{1,2}))?$/.exec(v)
+      const day = Number(m?.[1])
+      const month = m?.[2] === undefined ? undefined : Number(m[2]) - 1
+      if (!m || day < 1 || day > 31 || (month !== undefined && (month < 0 || month > 11)))
+        return { text: 'Не понял дату. Пример: /clawd подписка 15 или /clawd подписка 15.01' }
+      const renew = month === undefined ? { day } : { day, month }
+      await $.store.set('memory', { ...mem, renew, renewSaid: undefined })
+      return { text: `Запомнил: продление ${when(renew)}. Напомню за неделю, за 3 дня, накануне и в день оплаты` }
+    }
     if (/^(ии|ai)$/.test(arg)) {
       const ai = !(mem.ai ?? true)
       await $.store.set('memory', { ...mem, ai })
@@ -507,7 +665,7 @@ export const register: Register = on => {
       const since = new Date(mem.firstSeenAt).toLocaleDateString('ru-RU')
       return { text: `Clawd помнит: сегодня промптов ${mem.today}, всего ${mem.total}, гладили ${mem.pets} раз, знакомы с ${since}` }
     }
-    if (arg && !/^(pet|погладить)$/.test(arg)) return { text: 'Использование: /clawd [тихо|говори|ии|память]' }
+    if (arg && !/^(pet|погладить)$/.test(arg)) return { text: 'Использование: /clawd [тихо|говори|ии|ёлка|хэллоуин|праздники|подписка|память]' }
     const pets = mem.pets + 1
     await $.store.set('memory', { ...mem, pets })
     await update($, clawd, s => react(s, 'pet', Math.random))
@@ -522,7 +680,7 @@ export const register: Register = on => {
     const s: Clawd = { ...INITIAL, ...(await read($, clawd)) }
     const x = Math.min(s.x, cols)
     const walking = isWalking(s)
-    const { rows, side, headRow, hatRow } = pose(s, walking, s.festive && e.props.maxRows >= 4)
+    const { rows, side, headRow, hatRow } = pose(s, walking, e.props.maxRows >= 4 ? s.season : '')
     const bodyRow = headRow + 1
     const { Box, Text, Button } = $.ui.resolve(e)
 
@@ -541,7 +699,8 @@ export const register: Register = on => {
     const order: ('L' | 'R')[] = x > cols / 2 ? ['L', 'R'] : ['R', 'L']
     const where = bubble ? order.find(w => bubble.length <= free(w)) : undefined
 
-    const flakes = (len: number, row: number, from: number) => (s.festive ? snow(len, row, s.t, from) : ' '.repeat(len))
+    const flakes = (len: number, row: number, from: number) =>
+      s.season === 'ny' ? snow(len, row, s.t, from) : s.season === 'halloween' ? bats(len, row, s.t, from) : ' '.repeat(len)
     const left = rows.map((_, i) => {
       const items = (i === bodyRow && where === 'L' ? bubble : '') + (bSide === 'L' ? crew[i] ?? '' : '')
       return flakes(x + 1 - items.length, i, 0) + items
@@ -561,7 +720,9 @@ export const register: Register = on => {
           <Box flexDirection="column">
             {rows.map((r, i) =>
               i === hatRow
-                ? <Text key={'c' + i} color="#d42426">{r.slice(0, -1)}<Text color="#ffffff">{r.slice(-1)}</Text></Text>
+                ? s.season === 'ny'
+                  ? <Text key={'c' + i} color="#d42426">{r.slice(0, -1)}<Text color="#ffffff">{r.slice(-1)}</Text></Text>
+                  : <Text key={'c' + i} color="#8e44ad">{r}</Text>
                 : <Text key={'c' + i} color="claude">{r}</Text>)}
           </Box>
         </Button>

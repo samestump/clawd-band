@@ -1,9 +1,10 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
-  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, greetKey, isFestive, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
+  HAT, INITIAL, agentEnd, agentStart, aiAsk, buddies, classify, cleanLine, contextNote, fmtDur, greetKey, limitNote, nextRenewal, renewNote, sayRenew, HATS, bats, isFestive, isHalloween, seasonOf, isMainHead, onPrompt, poke, pose, promptKey, react, snow, step,
   toolEnd, toolStart, turnFact,
 } from './register'
+import { Q } from './quips'
 import type { Clawd } from '../types'
 
 // детерминированный «рандом» для повторяемости
@@ -188,17 +189,93 @@ test('Новый год: сезон, шапка, снег', async () => {
   expect(isFestive(new Date(2027, 0, 10))).toBe(true)
   expect(isFestive(new Date(2026, 11, 17))).toBe(false)
   expect(isFestive(new Date(2027, 0, 11))).toBe(false)
-  const p = pose(INITIAL, false, true)
+  const p = pose(INITIAL, false, 'ny')
   expect(p.rows.length).toBe(4)
   expect(p.rows[0]).toBe(HAT)
   expect(p.hatRow).toBe(0)
-  const sit = pose({ ...INITIAL, act: 'sit' }, false, true)
+  const sit = pose({ ...INITIAL, act: 'sit' }, false, 'ny')
   expect(sit.rows).toEqual([' '.repeat(9), HAT, ' ▐▛███▜▌ ', '▝▜█████▛▘'])
   expect(HAT.length).toBe(9)
   const flakes = snow(200, 1, 0, 0)
   expect(flakes.length).toBe(200)
   expect(/[*·]/.test(flakes)).toBe(true)
   expect(snow(200, 1, 5, 0) === flakes).toBe(false) // падает
+})
+
+test('Хэллоуин и переключатель праздников', async () => {
+  expect(isHalloween(new Date(2026, 9, 24))).toBe(true)
+  expect(isHalloween(new Date(2026, 10, 1))).toBe(true)
+  expect(isHalloween(new Date(2026, 9, 23))).toBe(false)
+  expect(seasonOf(new Date(2026, 9, 31))).toBe('halloween')
+  expect(seasonOf(new Date(2026, 11, 25))).toBe('ny')
+  expect(seasonOf(new Date(2026, 5, 1))).toBe('')
+  expect(seasonOf(new Date(2026, 5, 1), 'ny')).toBe('ny')
+  expect(seasonOf(new Date(2026, 5, 1), 'halloween')).toBe('halloween')
+  expect(seasonOf(new Date(2026, 11, 25), 'off')).toBe('')
+  expect(pose(INITIAL, false, 'halloween').rows[0]).toBe(HATS.halloween)
+  expect(HATS.halloween.length).toBe(9)
+  const sky = bats(300, 0, 0, 0)
+  expect(sky.length).toBe(300)
+  expect(/[v^]/.test(sky)).toBe(true)
+  expect(bats(300, 0, 3, 0) === sky).toBe(false) // летят
+})
+
+test('контекст: жалуется на порогах, радуется после /compact', async () => {
+  let s = contextNote(INITIAL, 40, seq())
+  expect(s.ctx).toBe(0)
+  s = contextNote(s, 52, () => 0)
+  expect(s.ctx).toBe(50)
+  expect(s.say).toBe('контекст уже 52%. Начинаю забывать начало')
+  expect(contextNote(s, 60, seq()).say).toBe(s.say) // тот же порог — молчит
+  s = contextNote(s, 93, seq())
+  expect(s.ctx).toBe(90)
+  expect(s.mood).toBe('scared')
+  s = contextNote({ ...s, say: '' }, 12, () => 0)
+  expect(s.ctx).toBe(0)
+  expect(s.say).toBe('о, полегчало. Что я забыл?')
+})
+
+test('лимиты: быстро сжёг — подколка, медленно — молчит до 80%', async () => {
+  const now = Date.parse('2026-12-17T12:00:00Z')
+  const at = (h: number) => new Date(now + h * 3600_000).toISOString()
+  // 60% за 1 час (сброс через 4 ч) — темп 60%/ч
+  let s = limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 60, resetsAt: at(4) }], now, () => 0)
+  expect(s.say).toBe('уже 60% лимита за 1 ч. Это рекорд?')
+  // тот же порог того же окна — молчит
+  expect(limitNote({ ...s, say: '' }, [{ kind: 'five_hour', percentUsed: 65, resetsAt: at(4) }], now, () => 0).say).toBe('')
+  // 55% за 4 часа — нормальный темп, молчит
+  expect(limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 55, resetsAt: at(1) }], now, () => 0).say).toBe('')
+  // 96% медленно — пугается, говорит, когда сброс
+  s = limitNote(INITIAL, [{ kind: 'five_hour', percentUsed: 96, resetsAt: at(0.5) }], now, () => 0.4)
+  expect(s.mood).toBe('scared')
+  expect(s.say).toBe('лимит почти всё. Обновится через 30 мин')
+  // недельный
+  expect(limitNote(INITIAL, [{ kind: 'seven_day', percentUsed: 72, resetsAt: at(48) }], now, () => 0).say)
+    .toBe('недельный лимит 72%, а неделя не кончилась')
+  expect(limitNote(INITIAL, [], now, () => 0).say).toBe('')
+  expect(fmtDur(80 * 60_000)).toBe('1 ч 20 мин')
+})
+
+test('подписка: даты продления и напоминания по одному разу', async () => {
+  const d = (y: number, m: number, day: number) => new Date(y, m, day, 15).getTime()
+  expect(nextRenewal({ day: 20 }, d(2026, 11, 17)).getDate()).toBe(20)
+  expect(nextRenewal({ day: 10 }, d(2026, 11, 17)).getMonth()).toBe(0) // уже прошло — следующий месяц (январь)
+  expect(nextRenewal({ day: 31 }, d(2027, 1, 10)).getDate()).toBe(28) // в феврале — последний день
+  expect(nextRenewal({ day: 15, month: 0 }, d(2026, 11, 17)).getFullYear()).toBe(2027)
+  expect(renewNote({ day: 30 }, undefined, d(2026, 11, 17))).toBe(null) // 13 дней — рано
+  const r7 = renewNote({ day: 22 }, undefined, d(2026, 11, 17))
+  expect(r7?.key).toBe('renew7')
+  expect(r7?.d).toBe('5 дней')
+  expect(renewNote({ day: 22 }, r7?.mark, d(2026, 11, 18))).toBe(null) // уже напоминал на этом пороге
+  expect(renewNote({ day: 22 }, r7?.mark, d(2026, 11, 20))?.key).toBe('renew3')
+  expect(renewNote({ day: 22 }, undefined, d(2026, 11, 21))?.key).toBe('renew1')
+  expect(renewNote({ day: 22 }, undefined, d(2026, 11, 22))?.key).toBe('renew0')
+  expect(sayRenew(INITIAL, 'renew3', '2 дня', () => 0).say).toBe('через 2 дня оплата. Проверь карту')
+})
+
+test('все фразы короткие', async () => {
+  const long = Object.values(Q).flat().filter(q => q.replace(/\{\w\}/g, '99%').length > 46)
+  expect(long).toEqual([])
 })
 
 test('коммит в main пугает', async () => {
@@ -259,9 +336,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
-test('в праздники с шапкой, снегом и помощниками рисуется', async ($, on) => {
+for (const season of ['ny', 'halloween'] as const)
+test(`в праздник ${season} с шапкой и помощниками рисуется`, async ($, on) => {
   on('state.get', () => ({
-    value: { value: { ...INITIAL, festive: true, crew: ['a', 'b'], x: 30, say: 'хо-хо-хо', t: 5 }, version: 1 },
+    value: { value: { ...INITIAL, season, crew: ['a', 'b'], x: 30, say: 'хо-хо-хо', t: 5 }, version: 1 },
   }))
   const ui = await $.ui.mount({ plugin: 'clawd-band', surface: 'terminal', component: 'AbovePrompt', props: props(10, 120) })
   expect(await ui.find({ type: 'Button' })).toBeDefined()
